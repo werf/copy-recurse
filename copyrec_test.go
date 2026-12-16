@@ -170,6 +170,8 @@ var _ = Describe("CopyRecurse", func() {
 				DestRel:            "link",
 				CopyRecurseOptions: copyrec.Options{},
 				CreateFilesFunc: func(config CopyRecurseTestConfig) {
+					// The source symlink points at an existing directory, so it must not be stat-ed as one.
+					Expect(os.Mkdir(filepath.Join(tmpSrc, "target"), 0o755)).To(Succeed())
 					Expect(os.Symlink("target", filepath.Join(tmpSrc, "symlink"))).To(Succeed())
 					createDirWithFile(filepath.Join(tmpRoot, "outside"))
 					Expect(os.Symlink(filepath.Join(tmpRoot, "outside"), filepath.Join(tmpDest, "link"))).To(Succeed())

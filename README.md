@@ -22,7 +22,9 @@ if err != nil {
     return err
 }
 
-copyRec.Run(ctx)
+if err := copyRec.Run(ctx); err != nil {
+    return err
+}
 ```
 
 Advanced:

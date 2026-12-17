@@ -2,7 +2,6 @@ package copyrec_test
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +43,11 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(entries).To(BeEmpty())
 		}
+	}
+
+	// A file of this size is still being copied by a worker when the walk gets to the entries after it.
+	writeBigFile := func(path string) {
+		Expect(os.WriteFile(filepath.Join(tmpSrc, path), make([]byte, 16<<20), 0o644)).To(Succeed())
 	}
 
 	BeforeEach(func() {
@@ -91,20 +95,38 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 				MatchFile: func(path string) (bool, error) { return true, nil },
 			}),
 			Entry("chain of symlinks", map[string]string{"bin": "sbin", "sbin": "usr/bin"}, "usr/bin", copyrec.Options{}),
+			Entry(`symlink through ".." of a directory`, map[string]string{"bin": "usr/bin/../bin"}, "usr/bin", copyrec.Options{}),
+			Entry(`symlink through ".." of a symlink to a directory`, map[string]string{"bin": "sbin/../bin", "sbin": "usr/bin"}, "usr/bin", copyrec.Options{}),
 			Entry("symlink leading above the dest root", map[string]string{"bin": "../../usr/bin"}, "usr/bin", copyrec.Options{}),
+			Entry(`symlink to ".." of the dest root`, map[string]string{"bin": ".."}, ".", copyrec.Options{}),
 			Entry("absolute symlink", map[string]string{"bin": "HOST"}, "HOST", copyrec.Options{}),
+			Entry("absolute symlink to the dest root", map[string]string{"bin": "/"}, ".", copyrec.Options{}),
 			Entry("relative symlink to an absolute symlink", map[string]string{"bin": "opt", "opt": "HOST"}, "HOST", copyrec.Options{}),
 		)
 
 		DescribeTable("replaces a symlink that leads to no directory inside the dest root with a directory",
 			func(links map[string]string) {
 				symlinkInDestRoot(links)
+				otherDirs := []string{".", "usr", "usr/bin"}
+				otherDirModes := map[string]os.FileMode{}
+				for _, dir := range otherDirs {
+					fi, _ := getFileInfoAndStat(inDestRoot(dir))
+					otherDirModes[dir] = fi.Mode()
+				}
 
 				Expect(copyToDestRoot(copyrec.Options{})).To(Succeed())
 
 				fi, _ := getFileInfoAndStat(inDestRoot("bin"))
 				Expect(fi.Mode().String()).To(Equal(os.FileMode(0o750 | os.ModeDir).String()))
 				Expect(getFileContent(inDestRoot("bin/tool"))).To(Equal("copied"))
+
+				// No other directory is copied into, or takes the mode of the source directory. The dest
+				// root takes the mode of the source root, which is the same.
+				for _, dir := range otherDirs {
+					fi, _ := getFileInfoAndStat(inDestRoot(dir))
+					Expect(fi.Mode()).To(Equal(otherDirModes[dir]), dir)
+					Expect(filepath.Join(inDestRoot(dir), "tool")).ToNot(BeAnExistingFile())
+				}
 				Expect(getFileContent(inDestRoot("usr/bin/keep"))).To(Equal("keep"))
 				expectHostUntouched()
 			},
@@ -112,6 +134,10 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Entry("dangling symlink", map[string]string{"bin": "missing"}),
 			Entry("symlink to a file", map[string]string{"bin": "usr/bin/keep"}),
 			Entry("symlink to a path below a file", map[string]string{"bin": "usr/bin/keep/sub"}),
+			Entry(`symlink to a directory through ".." of a missing path`, map[string]string{"bin": "missing/../usr/bin"}),
+			Entry(`symlink to a directory through ".." of a dangling symlink`, map[string]string{"bin": "sbin/../usr/bin", "sbin": "missing"}),
+			Entry(`symlink to ".." of a file`, map[string]string{"bin": "usr/bin/keep/.."}),
+			Entry(`symlink to ".." of a missing path`, map[string]string{"bin": "missing/.."}),
 			Entry("absolute symlink to a directory outside the dest root", map[string]string{"bin": "HOST"}),
 		)
 
@@ -151,66 +177,158 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Expect(getFileContent(inDestRoot("usr/bin/tool"))).To(Equal("copied"))
 			expectHostUntouched()
 		})
-	})
 
-	// The files of busyDir keep the two workers of busyOptions busy, so the copy of its last file is still
-	// queued when the walk gets to the next entries.
-	const lastBusyFile = "f11"
-	busyOptions := copyrec.Options{Parallelism: 2}
-	writeBusyDir := func(busyDir string) {
-		Expect(os.Mkdir(filepath.Join(tmpSrc, busyDir), 0o755)).To(Succeed())
-		for i := 0; i < 12; i++ {
-			Expect(os.WriteFile(filepath.Join(tmpSrc, busyDir, fmt.Sprintf("f%02d", i)), make([]byte, 2<<20), 0o644)).To(Succeed())
-		}
-	}
+		DescribeTable("gives the ownership of the source directory to a kept symlink, and not to the directory it leads to",
+			func(dirInTheGroup bool) {
+				gid := getOtherUserGroup()
+				gidOf := func(path string) int {
+					_, stat := getFileInfoAndStat(inDestRoot(path))
+					return int(stat.Gid)
+				}
+				if dirInTheGroup {
+					Expect(os.Lchown(inDestRoot("usr/bin"), -1, gid)).To(Succeed())
+				}
+				dirGID := gidOf("usr/bin")
+				Expect(os.Mkdir(filepath.Join(tmpSrc, "lib"), 0o755)).To(Succeed())
+				symlinkInDestRoot(map[string]string{"bin": "usr/bin", "lib": "missing"})
+				Expect(gidOf("bin")).ToNot(Equal(gid))
+
+				Expect(copyToDestRoot(copyrec.Options{GID: intToUint32Ptr(gid)})).To(Succeed())
+
+				Expect(gidOf("bin")).To(Equal(gid))
+				Expect(gidOf("usr/bin")).To(Equal(dirGID))
+				Expect(gidOf("usr/bin/tool")).To(Equal(gid))
+				// The directory that replaces a symlink is given the ownership, as a created directory is.
+				Expect(gidOf("lib")).To(Equal(gid))
+			},
+			Entry("with the directory in another group", false),
+			Entry("with the directory in the group of the source directory", true),
+		)
+
+		DescribeTable("follows a kept symlink again once a copied symlink changes where it leads",
+			func(opts copyrec.Options) {
+				// bin leads to current, which is the dest root until the symlink copied to bin/current
+				// makes it v2: bin/tool, copied next, lands there.
+				Expect(os.Symlink("v2", filepath.Join(tmpSrc, "bin", "current"))).To(Succeed())
+				Expect(os.Mkdir(inDestRoot("v2"), 0o755)).To(Succeed())
+				symlinkInDestRoot(map[string]string{"bin": "current", "current": "."})
+
+				Expect(copyToDestRoot(opts)).To(Succeed())
+
+				Expect(os.Readlink(inDestRoot("bin"))).To(Equal("current"))
+				Expect(os.Readlink(inDestRoot("current"))).To(Equal("v2"))
+				Expect(getFileContent(inDestRoot("v2/tool"))).To(Equal("copied"))
+				Expect(inDestRoot("tool")).ToNot(BeAnExistingFile())
+			},
+			Entry("with one copy at a time", copyrec.Options{}),
+			Entry("with copies run concurrently", copyrec.Options{Parallelism: 8}),
+		)
+	})
 
 	DescribeTable("copies entries that land on one path through a symlink in the order they are walked",
 		func(link, dir string) {
 			// Both source directories have the file, and the one walked last is copied over the other.
 			firstDir, lastDir := min(link, dir), max(link, dir)
-			writeBusyDir(firstDir)
-			Expect(os.Mkdir(filepath.Join(tmpSrc, lastDir), 0o755)).To(Succeed())
-			Expect(os.WriteFile(filepath.Join(tmpSrc, lastDir, lastBusyFile), []byte("last"), 0o644)).To(Succeed())
+			for _, srcDir := range []string{firstDir, lastDir} {
+				Expect(os.Mkdir(filepath.Join(tmpSrc, srcDir), 0o755)).To(Succeed())
+			}
+			writeBigFile(filepath.Join(firstDir, "file"))
+			Expect(os.WriteFile(filepath.Join(tmpSrc, lastDir, "file"), []byte("last"), 0o644)).To(Succeed())
 			Expect(os.Mkdir(inDestRoot(dir), 0o755)).To(Succeed())
 			symlinkInDestRoot(map[string]string{link: dir})
 
-			Expect(copyToDestRoot(busyOptions)).To(Succeed())
+			Expect(copyToDestRoot(copyrec.Options{Parallelism: 2})).To(Succeed())
 
-			Expect(getFileContent(inDestRoot(filepath.Join(dir, lastBusyFile)))).To(Equal("last"))
+			Expect(getFileContent(inDestRoot(filepath.Join(dir, "file")))).To(Equal("last"))
 		},
-		Entry("queued copies first, then a copy through the symlink", "zbin", "abin"),
-		Entry("copies through the symlink first, then a queued copy", "abin", "zdir"),
+		Entry("a copy started before the symlink, then a copy through the symlink", "zbin", "abin"),
+		Entry("a copy through the symlink, then a copy of an entry walked after it", "abin", "zdir"),
 	)
 
-	It("resolves a symlink after the copies queued before it", func() {
-		// The symlink copied to adir is what zbin leads through once it is copied.
-		writeBusyDir("aaa")
-		Expect(os.Symlink(hostDir, filepath.Join(tmpSrc, "adir"))).To(Succeed())
-		Expect(os.Mkdir(filepath.Join(tmpSrc, "zbin"), 0o755)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(tmpSrc, "zbin", "tool"), []byte("copied"), 0o755)).To(Succeed())
-		Expect(os.Mkdir(inDestRoot("adir"), 0o755)).To(Succeed())
-		symlinkInDestRoot(map[string]string{"zbin": "adir"})
+	DescribeTable("copies entries in the order they are walked once a copied symlink makes them land on one path",
+		func(opts copyrec.Options) {
+			// a/back leads to the dest root: the symlink copied to a/back/a replaces the directory a, and
+			// a/file lands on z/file, which is copied next.
+			for _, srcDir := range []string{"a/back", "z"} {
+				Expect(os.MkdirAll(filepath.Join(tmpSrc, srcDir), 0o755)).To(Succeed())
+			}
+			Expect(os.Symlink("z", filepath.Join(tmpSrc, "a", "back", "a"))).To(Succeed())
+			writeBigFile("a/file")
+			Expect(os.WriteFile(filepath.Join(tmpSrc, "z", "file"), []byte("last"), 0o644)).To(Succeed())
+			for _, dir := range []string{"a", "z"} {
+				Expect(os.Mkdir(inDestRoot(dir), 0o755)).To(Succeed())
+			}
+			symlinkInDestRoot(map[string]string{"a/back": ".."})
 
-		Expect(copyToDestRoot(busyOptions)).To(Succeed())
+			Expect(copyToDestRoot(opts)).To(Succeed())
 
-		Expect(os.Readlink(inDestRoot("adir"))).To(Equal(hostDir))
-		Expect(getFileContent(inDestRoot("zbin/tool"))).To(Equal("copied"))
-		expectHostUntouched()
+			Expect(os.Readlink(inDestRoot("a"))).To(Equal("z"))
+			Expect(getFileContent(inDestRoot("z/file"))).To(Equal("last"))
+		},
+		Entry("with one copy at a time", copyrec.Options{}),
+		Entry("with copies run concurrently", copyrec.Options{Parallelism: 8}),
+	)
+
+	Describe("with copies started before a symlink", func() {
+		// The big files keep both workers busy: the copy of the entry walked after them is not started
+		// when the walk gets to zbin.
+		BeforeEach(func() {
+			for _, srcDir := range []string{"aaa", "zbin"} {
+				Expect(os.Mkdir(filepath.Join(tmpSrc, srcDir), 0o755)).To(Succeed())
+			}
+			writeBigFile("aaa/f0")
+			writeBigFile("aaa/f1")
+			Expect(os.WriteFile(filepath.Join(tmpSrc, "zbin", "tool"), []byte("copied"), 0o755)).To(Succeed())
+		})
+
+		It("follows the symlink once they are done", func() {
+			// The symlink copied to adir is what zbin leads through, to no directory inside the dest root.
+			Expect(os.Symlink(hostDir, filepath.Join(tmpSrc, "adir"))).To(Succeed())
+			Expect(os.Mkdir(inDestRoot("adir"), 0o755)).To(Succeed())
+			symlinkInDestRoot(map[string]string{"zbin": "adir"})
+
+			Expect(copyToDestRoot(copyrec.Options{Parallelism: 2})).To(Succeed())
+
+			Expect(os.Readlink(inDestRoot("adir"))).To(Equal(hostDir))
+			Expect(getFileContent(inDestRoot("zbin/tool"))).To(Equal("copied"))
+			expectHostUntouched()
+		})
+
+		It("fails with the error of one of them, leaving the symlink as it is", func() {
+			if os.Geteuid() == 0 {
+				Skip("root reads a file that has no permissions")
+			}
+			Expect(os.WriteFile(filepath.Join(tmpSrc, "aaa", "unreadable"), nil, 0o000)).To(Succeed())
+			symlinkInDestRoot(map[string]string{"zbin": "missing"})
+
+			Expect(copyToDestRoot(copyrec.Options{Parallelism: 2})).To(MatchError(os.ErrPermission))
+
+			Expect(os.Readlink(inDestRoot("zbin"))).To(Equal("missing"))
+		})
 	})
 
-	It("fails instead of writing outside the dest root when a copied symlink replaces a directory a kept symlink leads to", func() {
-		// abin leads to zdir, and abin/up back to the dest root: the symlink copied to abin/up/zdir replaces
-		// zdir, the directory abin/zz is copied into next.
-		Expect(os.MkdirAll(filepath.Join(tmpSrc, "abin", "up"), 0o755)).To(Succeed())
-		Expect(os.Symlink(hostDir, filepath.Join(tmpSrc, "abin", "up", "zdir"))).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(tmpSrc, "abin", "zz"), []byte("copied"), 0o644)).To(Succeed())
-		Expect(os.Mkdir(inDestRoot("zdir"), 0o755)).To(Succeed())
-		symlinkInDestRoot(map[string]string{"abin": "zdir", "zdir/up": ".."})
+	DescribeTable("replaces a kept symlink once a copied symlink makes it lead to no directory inside the dest root",
+		func(file string) {
+			// abin leads to zdir, and abin/up back to the dest root: the symlink copied to abin/up/zdir
+			// replaces the directory zdir.
+			Expect(os.MkdirAll(filepath.Join(tmpSrc, "abin", "up"), 0o755)).To(Succeed())
+			Expect(os.Symlink(hostDir, filepath.Join(tmpSrc, "abin", "up", "zdir"))).To(Succeed())
+			Expect(os.MkdirAll(filepath.Dir(filepath.Join(tmpSrc, file)), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(tmpSrc, file), []byte("copied"), 0o644)).To(Succeed())
+			Expect(os.Mkdir(inDestRoot("zdir"), 0o755)).To(Succeed())
+			symlinkInDestRoot(map[string]string{"abin": "zdir", "zdir/up": ".."})
 
-		Expect(copyToDestRoot(copyrec.Options{})).ToNot(Succeed())
+			Expect(copyToDestRoot(copyrec.Options{})).To(Succeed())
 
-		expectHostUntouched()
-	})
+			fi, _ := getFileInfoAndStat(inDestRoot("abin"))
+			Expect(fi.IsDir()).To(BeTrue())
+			Expect(getFileContent(inDestRoot(file))).To(Equal("copied"))
+			Expect(os.Readlink(inDestRoot("zdir"))).To(Equal(hostDir))
+			expectHostUntouched()
+		},
+		Entry("before a file is copied through it", "abin/zz"),
+		Entry("before a directory is copied through it", "abin/zz/file"),
+	)
 
 	It("copies a directory to the dest root itself", func() {
 		Expect(os.Chmod(tmpSrc, 0o700)).To(Succeed())
@@ -233,7 +351,15 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 		Expect(getFileContent(inDestRoot("new/dir/dest/file"))).To(Equal("copied"))
 	})
 
-	DescribeTable("fails when a symlink on the way to the parent directory of dest is absolute or leads out of the dest root",
+	It("fails when the parent directory of dest is missing and is not to be created", func() {
+		copyRec, err := copyrec.New(tmpSrc, inDestRoot("new/dest"), copyrec.Options{DestRoot: destRoot, AbortIfDestParentDirNotExists: true})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(copyRec.Run(ctx)).To(MatchError(ContainSubstring("does not exist")))
+
+		Expect(inDestRoot("new")).ToNot(BeADirectory())
+	})
+
+	DescribeTable("fails when a symlink on the way to the parent directory of dest is absolute or leads above the dest root",
 		func(target, dest string) {
 			Expect(os.WriteFile(filepath.Join(tmpSrc, "file"), []byte("copied"), 0o644)).To(Succeed())
 			Expect(os.MkdirAll(inDestRoot("HOST"), 0o755)).To(Succeed())
@@ -264,8 +390,39 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 		expectHostUntouched()
 	})
 
-	It("refuses a dest outside the dest root", func() {
-		_, err := copyrec.New(tmpSrc, hostDir, copyrec.Options{DestRoot: destRoot})
-		Expect(err).To(MatchError(ContainSubstring("is not inside dest root")))
+	It("replaces a dest symlink to a directory outside the dest root with a copied symlink, as it is", func() {
+		Expect(os.Symlink("./file", filepath.Join(tmpSrc, "symlink"))).To(Succeed())
+		symlinkInDestRoot(map[string]string{"link": "HOST"})
+
+		copyRec, err := copyrec.New(filepath.Join(tmpSrc, "symlink"), inDestRoot("link"), copyrec.Options{DestRoot: destRoot})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(copyRec.Run(ctx)).To(Succeed())
+
+		Expect(os.Readlink(inDestRoot("link"))).To(Equal("./file"))
+		expectHostUntouched()
 	})
+
+	DescribeTable("refuses a dest outside the dest root",
+		func(dest string) {
+			_, err := copyrec.New(tmpSrc, inDestRoot(dest), copyrec.Options{DestRoot: destRoot})
+			Expect(err).To(MatchError(ContainSubstring("is not inside dest root")))
+		},
+		Entry("a directory outside the dest root", "../../host"),
+		Entry("a path that starts with the path of the dest root", "../root-other/dest"),
+	)
 })
+
+// getOtherUserGroup returns a group of the user that files are not created with, or skips the spec.
+func getOtherUserGroup() int {
+	groups, err := os.Getgroups()
+	Expect(err).ToNot(HaveOccurred())
+
+	for _, group := range groups {
+		if group != os.Getegid() {
+			return group
+		}
+	}
+
+	Skip("the user is in a single group")
+	return 0
+}

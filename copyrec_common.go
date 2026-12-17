@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"sync/atomic"
 )
 
 type DirAction int
@@ -47,16 +48,20 @@ type Options struct {
 	// host. dest has to be DestRoot or a path inside it. With DestRoot set:
 	//
 	//   - A destination symlink in place of a copied directory is kept when it leads to a directory, and
-	//     the entries are copied into that directory, which gets the permissions and ownership of the
-	//     source directory. The symlink is resolved inside DestRoot: an absolute target starts at
-	//     DestRoot and ".." does not lead above it. A symlink that leads to no directory is replaced
+	//     the entries are copied into that directory. The symlink is followed inside DestRoot, the way a
+	//     process with DestRoot as its root directory follows it: an absolute target starts at DestRoot,
+	//     ".." in DestRoot leads to DestRoot, and every path element on the way has to be a directory or
+	//     lead to one. As with "rsync --keep-dirlinks", the directory gets the permissions of the source
+	//     directory, and the symlink gets its ownership. A symlink that leads to no directory is replaced
 	//     with a directory. Without DestRoot such a symlink is replaced when it is below dest, and
 	//     resolved on the host when it is dest.
-	//   - Entries copied through a kept symlink are copied one by one, in the order they are walked, after
-	//     the copies started before them: they can land on a path that another entry is copied to.
+	//   - From the first destination symlink in place of a copied directory on, the entries are copied
+	//     one by one, in the order they are walked, whatever Parallelism is: an entry copied through a
+	//     symlink can land on a path that another entry is copied to, and can change where a symlink
+	//     leads. A symlink is followed as it is by the time its directory is copied.
 	//   - Destination paths are accessed inside DestRoot, with os.Root: nothing is created, changed or
-	//     removed outside of it. A symlink on the way to the parent directory of dest is not resolved
-	//     inside DestRoot: the copy fails when it is absolute or leads out of DestRoot.
+	//     removed outside of it. A symlink on the way to the parent directory of dest is followed as
+	//     os.Root follows it: the copy fails when the symlink is absolute or leads above DestRoot.
 	DestRoot string
 }
 
@@ -79,6 +84,8 @@ type CopyRecurse struct {
 	destRootFS *os.Root
 	// followedDestDirs maps a destination directory that is a kept symlink to the directory it leads to.
 	followedDestDirs map[string]string
+	// destRemoved is set once something is removed from the destination.
+	destRemoved atomic.Bool
 
 	processUmask os.FileMode
 	processUID   int
@@ -89,7 +96,6 @@ type CopyRecurse struct {
 	workCtx     context.Context
 	workCancel  context.CancelFunc
 	workWG      sync.WaitGroup
-	queuedWG    sync.WaitGroup
 	errMu       sync.Mutex
 	firstErr    error
 }

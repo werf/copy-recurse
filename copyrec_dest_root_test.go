@@ -455,6 +455,7 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			for _, file := range []string{"file1", "file2"} {
 				Expect(getFileContent(inDestRoot(filepath.Join(dir, file)))).To(Equal(file))
 			}
+			Expect(inDestRoot("a/sub")).ToNot(BeADirectory())
 		},
 		Entry("a directory in the middle of the chain", strings.Repeat("a/up/", 20)+"a/sub"),
 		Entry("the last directory of the chain", strings.Repeat("a/up/", 20)+"a"),

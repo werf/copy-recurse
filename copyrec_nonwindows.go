@@ -99,8 +99,9 @@ func New(src, dest string, opts Options) (*CopyRecurse, error) {
 }
 
 func (c *CopyRecurse) Run(ctx context.Context) error {
-	// What is known about the destination is from this run only.
+	// What is known about the destination is from this run only, and so is the error of the workers.
 	c.visitedDestDirs = nil
+	c.firstErr = nil
 	if c.destRoot != "" {
 		destRootFS, err := os.OpenRoot(c.destRoot)
 		if err != nil {
@@ -496,6 +497,11 @@ func (c *CopyRecurse) createEmptyDirsChain(ctx context.Context, destPath string)
 		if err := c.createEmptyDirInChain(ctx, dir); err != nil {
 			return fmt.Errorf("error creating empty dir %q: %w", destPath, err)
 		}
+
+		// A directory replaced on the way can be one that a directory visited before leads through.
+		if c.destRemoved.Load() && len(c.followedDestDirs) > 0 {
+			return c.createEmptyDirsChain(ctx, destPath)
+		}
 	}
 
 	c.visitedDestDirs = append(c.visitedDestDirs, dirsToVisit...)
@@ -531,8 +537,8 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 	ownerPath := c.followedDestPath(destPath)
 	ownerFileInfo, err := c.destLstat(ownerPath)
 
-	// With a dest root, a symlink that leads to a directory is kept. As with "rsync --keep-dirlinks",
-	// the directory gets the permissions of the source directory, and the symlink gets its ownership.
+	// With a dest root, a symlink that leads to a directory is kept. The directory gets the permissions
+	// of the source directory, and the symlink gets its ownership.
 	dirPath, dirFileInfo := ownerPath, ownerFileInfo
 	if err == nil && c.destRootFS != nil && ownerFileInfo.Mode()&os.ModeSymlink != 0 {
 		// The symlinks are counted on the whole path to the directory, from the dest root.

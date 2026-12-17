@@ -51,8 +51,8 @@ type Options struct {
 	//     the entries are copied into that directory. The symlink is followed inside DestRoot, the way a
 	//     process with DestRoot as its root directory follows it: an absolute target starts at DestRoot,
 	//     ".." in DestRoot leads to DestRoot, and every path element on the way has to be a directory or
-	//     lead to one. As with "rsync --keep-dirlinks", the directory gets the permissions of the source
-	//     directory, and the symlink gets its ownership. A symlink that leads to no directory is replaced
+	//     lead to one. The directory gets the permissions of the source directory, and the symlink gets
+	//     its ownership: the directory keeps its owner. A symlink that leads to no directory is replaced
 	//     with a directory. Without DestRoot such a symlink is replaced when it is below dest, and
 	//     resolved on the host when it is dest.
 	//   - From the first destination symlink in place of a copied directory on, the entries are copied

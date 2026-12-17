@@ -55,7 +55,7 @@ func mkTree(tb testing.TB, root string, spec treeSpec) {
 	}
 }
 
-func benchOne(b *testing.B, spec treeSpec, parallelism int) {
+func benchOne(b *testing.B, spec treeSpec, parallelism int, destRoot bool) {
 	src := b.TempDir()
 	mkTree(b, src, spec)
 	b.ResetTimer()
@@ -64,7 +64,12 @@ func benchOne(b *testing.B, spec treeSpec, parallelism int) {
 		dest := b.TempDir()
 		b.StartTimer()
 
-		cr, err := copyrec.New(src, dest, copyrec.Options{Parallelism: parallelism})
+		opts := copyrec.Options{Parallelism: parallelism}
+		if destRoot {
+			opts.DestRoot = dest
+		}
+
+		cr, err := copyrec.New(src, dest, opts)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -81,7 +86,18 @@ func BenchmarkCopyRecurse(b *testing.B) {
 	for _, spec := range benchTrees {
 		for _, p := range []int{1, 4, 8, 16} {
 			b.Run(fmt.Sprintf("%s/p=%d", spec.name, p), func(b *testing.B) {
-				benchOne(b, spec, p)
+				benchOne(b, spec, p, false)
+			})
+		}
+	}
+}
+
+// BenchmarkCopyRecurseDestRoot copies the same trees with dest as the dest root.
+func BenchmarkCopyRecurseDestRoot(b *testing.B) {
+	for _, spec := range benchTrees {
+		for _, p := range []int{1, 8} {
+			b.Run(fmt.Sprintf("%s/p=%d", spec.name, p), func(b *testing.B) {
+				benchOne(b, spec, p, true)
 			})
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"sync/atomic"
 )
 
 type DirAction int
@@ -42,6 +43,26 @@ type Options struct {
 	// Values <= 1 keep the previous serial behavior. Directory creation and match
 	// callbacks always run on the walker goroutine regardless of this value.
 	Parallelism int
+
+	// DestRoot is the root of the filesystem dest is in, such as the root of a container mounted on the
+	// host. dest has to be DestRoot or a path inside it. With DestRoot set:
+	//
+	//   - A destination symlink in place of a copied directory is kept when it leads to a directory, and
+	//     the entries are copied into that directory. The symlink is followed inside DestRoot, the way a
+	//     process with DestRoot as its root directory follows it: an absolute target starts at DestRoot,
+	//     ".." in DestRoot leads to DestRoot, and every path element on the way has to be a directory or
+	//     lead to one. The directory gets the permissions of the source directory, and the symlink gets
+	//     its ownership: the directory keeps its owner. A symlink that leads to no directory is replaced
+	//     with a directory. Without DestRoot such a symlink is replaced when it is below dest, and
+	//     resolved on the host when it is dest.
+	//   - From the first destination symlink in place of a copied directory on, the entries are copied
+	//     one by one, in the order they are walked, whatever Parallelism is: an entry copied through a
+	//     symlink can land on a path that another entry is copied to, and can change where a symlink
+	//     leads. A symlink is followed as it is by the time its directory is copied.
+	//   - Destination paths are accessed inside DestRoot, with os.Root: nothing is created, changed or
+	//     removed outside of it. A symlink on the way to the parent directory of dest is followed as
+	//     os.Root follows it: the copy fails when the symlink is absolute or leads above DestRoot.
+	DestRoot string
 }
 
 type CopyRecurse struct {
@@ -58,9 +79,15 @@ type CopyRecurse struct {
 	// TODO: how memory/CPU-effective is working with this?
 	visitedDestDirs []string
 
+	destRoot string
+	// destRootFS runs the destination operations inside destRoot. It is nil without destRoot.
+	destRootFS *os.Root
+	// followedDestDirs maps a destination directory that is a kept symlink to the directory it leads to.
+	followedDestDirs map[string]string
+	// destRemoved is set once something is removed from the destination.
+	destRemoved atomic.Bool
+
 	processUmask os.FileMode
-	processUID   int
-	processGID   int
 
 	parallelism int
 	workCh      chan copyJob

@@ -3,6 +3,7 @@ module github.com/werf/copy-recurse
 go 1.26.7
 
 require (
+	github.com/cyphar/filepath-securejoin v0.7.0
 	github.com/onsi/ginkgo/v2 v2.38.0
 	github.com/onsi/gomega v1.45.1
 	github.com/werf/logboek v0.7.2-0.20261216134357-920e1fa76f52

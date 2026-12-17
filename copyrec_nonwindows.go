@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 
+	securejoin "github.com/cyphar/filepath-securejoin"
+
 	"github.com/werf/logboek"
 )
 
@@ -51,10 +53,22 @@ func New(src, dest string, opts Options) (*CopyRecurse, error) {
 		return nil, fmt.Errorf("error getting absolute path for dest %q: %w", dest, err)
 	}
 
-	// Only a directory is copied into what a dest symlink points to. A file or a symlink
-	// replaces dest itself: following the symlink would make the copy remove the directory
-	// it points to, wherever that is.
-	if srcFileInfo, err := os.Lstat(copyRec.src); err == nil && srcFileInfo.IsDir() {
+	if opts.DestRoot != "" {
+		copyRec.destRoot, err = filepath.Abs(opts.DestRoot)
+		if err != nil {
+			return nil, fmt.Errorf("error getting absolute path for dest root %q: %w", opts.DestRoot, err)
+		}
+
+		if rel, err := filepath.Rel(copyRec.destRoot, copyRec.dest); err != nil || !filepath.IsLocal(rel) {
+			return nil, fmt.Errorf("dest %q is not inside dest root %q", copyRec.dest, copyRec.destRoot)
+		}
+
+		copyRec.followedDestDirs = map[string]string{}
+	} else if srcFileInfo, err := os.Lstat(copyRec.src); err == nil && srcFileInfo.IsDir() {
+		// Only a directory is copied into what a dest symlink points to. A file or a symlink
+		// replaces dest itself: following the symlink would make the copy remove the directory
+		// it points to, wherever that is. With a dest root, the dest symlink is resolved inside
+		// of it once the directory is copied.
 		copyRec.dest, err = dereferenceDestIfDir(copyRec.dest)
 		if err != nil {
 			return nil, fmt.Errorf("error dereferencing dest if directory: %w", err)
@@ -88,6 +102,15 @@ func New(src, dest string, opts Options) (*CopyRecurse, error) {
 }
 
 func (c *CopyRecurse) Run(ctx context.Context) error {
+	if c.destRoot != "" {
+		destRootFS, err := os.OpenRoot(c.destRoot)
+		if err != nil {
+			return fmt.Errorf("error opening dest root: %w", err)
+		}
+		defer destRootFS.Close()
+		c.destRootFS = destRootFS
+	}
+
 	if err := c.prepareDestParentDir(ctx); err != nil {
 		return fmt.Errorf("error creating destination directory: %w", err)
 	}
@@ -157,12 +180,12 @@ func (c *CopyRecurse) stopWorkers() error {
 func (c *CopyRecurse) workerLoop() {
 	defer c.workWG.Done()
 	for job := range c.workCh {
-		if c.workError() != nil {
-			continue
+		if c.workError() == nil {
+			if err := c.runJob(c.workCtx, job); err != nil {
+				c.recordErr(err)
+			}
 		}
-		if err := c.runJob(c.workCtx, job); err != nil {
-			c.recordErr(err)
-		}
+		c.queuedWG.Done()
 	}
 }
 
@@ -194,38 +217,30 @@ func (c *CopyRecurse) workError() error {
 	return c.firstErr
 }
 
-func (c *CopyRecurse) enqueueOrRunFile(ctx context.Context, src string, srcFileInfo os.FileInfo, srcStat *syscall.Stat_t, dest string) error {
-	if c.workCh == nil {
-		return c.copyFile(ctx, src, srcFileInfo, srcStat, dest)
-	}
-	if e := c.workError(); e != nil {
-		return e
-	}
-	select {
-	case <-c.workCtx.Done():
-		if e := c.workError(); e != nil {
-			return e
-		}
-		return c.workCtx.Err()
-	case c.workCh <- copyJob{kind: copyJobFile, src: src, dest: dest, srcFileInfo: srcFileInfo}:
-		return nil
-	}
-}
+// enqueueOrRun copies a file or a symlink right away, or hands the copy over to the workers.
+func (c *CopyRecurse) enqueueOrRun(ctx context.Context, job copyJob) error {
+	// What is copied through a kept symlink can land on a path another entry is copied to, so it is
+	// copied in the order of the walk. No copy is queued by then: followDestDir waited for them.
+	// TODO: these entries are copied one by one. The workers could copy the entries of one directory.
+	var followed bool
+	job.dest, followed = c.followedDestPath(job.dest)
 
-func (c *CopyRecurse) enqueueOrRunSymlink(ctx context.Context, src, dest string) error {
-	if c.workCh == nil {
-		return c.copySymlink(ctx, src, dest)
+	if c.workCh == nil || followed {
+		return c.runJob(ctx, job)
 	}
 	if e := c.workError(); e != nil {
 		return e
 	}
+
+	c.queuedWG.Add(1)
 	select {
 	case <-c.workCtx.Done():
+		c.queuedWG.Done()
 		if e := c.workError(); e != nil {
 			return e
 		}
 		return c.workCtx.Err()
-	case c.workCh <- copyJob{kind: copyJobSymlink, src: src, dest: dest}:
+	case c.workCh <- job:
 		return nil
 	}
 }
@@ -241,14 +256,18 @@ func statOf(fi os.FileInfo) *syscall.Stat_t {
 func (c *CopyRecurse) prepareDestParentDir(ctx context.Context) error {
 	logboek.Context(ctx).Debug().LogF("Preparing parent dir for destination %q.\n", c.dest)
 
+	if c.dest == c.destRoot {
+		return nil
+	}
+
 	destParentDir := getParentDir(c.dest)
-	if fileInfo, err := os.Lstat(destParentDir); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+	if fileInfo, err := c.destLstat(destParentDir); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		if c.abortIfDestParentDirNotExists {
 			return fmt.Errorf("directory %q does not exist", destParentDir)
 		}
 
 		logboek.Context(ctx).Debug().LogF("Creating destination parent dir (and its parents) at %q.\n", destParentDir)
-		if err := os.MkdirAll(destParentDir, os.ModePerm); err != nil {
+		if err := c.destMkdirAll(destParentDir, os.ModePerm); err != nil {
 			return fmt.Errorf("error creating directories up to parent destination directory %q: %w", destParentDir, err)
 		}
 	} else if err != nil {
@@ -258,7 +277,7 @@ func (c *CopyRecurse) prepareDestParentDir(ctx context.Context) error {
 			return fmt.Errorf("error recreating parent dir: %w", err)
 		}
 	} else if fileInfo.Mode()&os.ModeSymlink != 0 {
-		if dereferencedDestParentDir, err := os.Stat(destParentDir); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if dereferencedDestParentDir, err := c.destStat(destParentDir); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			if err := c.recreateParentDir(ctx, destParentDir); err != nil {
 				return fmt.Errorf("error recreating parent dir: %w", err)
 			}
@@ -280,12 +299,12 @@ func (c *CopyRecurse) recreateParentDir(ctx context.Context, destParentDir strin
 	}
 
 	logboek.Context(ctx).Debug().LogF("Removing file in place of a destination parent dir %q.\n", destParentDir)
-	if err := os.RemoveAll(destParentDir); err != nil {
+	if err := c.destRemoveAll(destParentDir); err != nil {
 		return fmt.Errorf("error removing file in place of a destination parent dir %q: %w", destParentDir, err)
 	}
 
 	logboek.Context(ctx).Debug().LogF("Creating destination parent dir (and its parents) at %q.\n", destParentDir)
-	if err := os.MkdirAll(destParentDir, os.ModePerm); err != nil {
+	if err := c.destMkdirAll(destParentDir, os.ModePerm); err != nil {
 		return fmt.Errorf("error creating directories up to parent destination directory %q: %w", destParentDir, err)
 	}
 
@@ -384,7 +403,7 @@ func (c *CopyRecurse) copyRecurse(ctx context.Context, src, dest string) error {
 					return fmt.Errorf("error creating empty dirs chain: %w", err)
 				}
 
-				if err := c.enqueueOrRunFile(ctx, absEntrySrcPath, srcEntryFileInfo, statOf(srcEntryFileInfo), absEntryDestPath); err != nil {
+				if err := c.enqueueOrRun(ctx, copyJob{kind: copyJobFile, src: absEntrySrcPath, dest: absEntryDestPath, srcFileInfo: srcEntryFileInfo}); err != nil {
 					return fmt.Errorf("error copying file: %w", err)
 				}
 			case srcEntryFileInfo.Mode()&os.ModeSymlink != 0:
@@ -392,7 +411,7 @@ func (c *CopyRecurse) copyRecurse(ctx context.Context, src, dest string) error {
 					return fmt.Errorf("error creating empty dirs chain: %w", err)
 				}
 
-				if err := c.enqueueOrRunSymlink(ctx, absEntrySrcPath, absEntryDestPath); err != nil {
+				if err := c.enqueueOrRun(ctx, copyJob{kind: copyJobSymlink, src: absEntrySrcPath, dest: absEntryDestPath}); err != nil {
 					return fmt.Errorf("error copying symlink: %w", err)
 				}
 			default:
@@ -404,18 +423,13 @@ func (c *CopyRecurse) copyRecurse(ctx context.Context, src, dest string) error {
 			return fmt.Errorf("error walking path: %w", err)
 		}
 	case srcFileInfo.Mode().IsRegular():
-		var srcStat *syscall.Stat_t
-		if c.uid == nil || c.gid == nil {
-			srcStat = srcFileInfo.Sys().(*syscall.Stat_t)
-		}
-
 		if dest != c.dest {
 			if err := c.createEmptyDirsChain(ctx, getParentDir(dest)); err != nil {
 				return fmt.Errorf("error creating empty dirs chain: %w", err)
 			}
 		}
 
-		if err := c.enqueueOrRunFile(ctx, src, srcFileInfo, srcStat, dest); err != nil {
+		if err := c.enqueueOrRun(ctx, copyJob{kind: copyJobFile, src: src, dest: dest, srcFileInfo: srcFileInfo}); err != nil {
 			return fmt.Errorf("error copying file: %w", err)
 		}
 	case srcFileInfo.Mode()&os.ModeSymlink != 0:
@@ -425,7 +439,7 @@ func (c *CopyRecurse) copyRecurse(ctx context.Context, src, dest string) error {
 			}
 		}
 
-		if err := c.enqueueOrRunSymlink(ctx, src, dest); err != nil {
+		if err := c.enqueueOrRun(ctx, copyJob{kind: copyJobSymlink, src: src, dest: dest}); err != nil {
 			return fmt.Errorf("error copying symlink: %w", err)
 		}
 	default:
@@ -514,15 +528,15 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 	var existingStat *syscall.Stat_t
 	freshlyCreated := false
 
-	destFileInfo, err := os.Lstat(destPath)
+	destPath, destFileInfo, err := c.followDestDir(destPath)
 	if errors.Is(err, os.ErrNotExist) {
 		logboek.Context(ctx).Debug().LogF("Creating dir %q with perms %s.\n", destPath, perm)
-		if err := os.Mkdir(destPath, perm); err != nil {
+		if err := c.destMkdir(destPath, perm); err != nil {
 			return fmt.Errorf("error creating directory %q: %w", destPath, err)
 		}
 		freshlyCreated = true
 		if perm&c.processUmask != 0 {
-			if err := os.Chmod(destPath, perm); err != nil {
+			if err := c.destChmod(destPath, perm); err != nil {
 				return fmt.Errorf("error changing permissions for %q to %s: %w", destPath, perm, err)
 			}
 		}
@@ -530,17 +544,17 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 		return fmt.Errorf("can't get file info for %q: %w", destPath, err)
 	} else if !destFileInfo.IsDir() {
 		logboek.Context(ctx).Debug().LogF("Removing path %q.\n", destPath)
-		if err := os.RemoveAll(destPath); err != nil {
+		if err := c.destRemoveAll(destPath); err != nil {
 			return fmt.Errorf("error removing path %q: %w", destPath, err)
 		}
 
 		logboek.Context(ctx).Debug().LogF("Creating dir %q with perms %s.\n", destPath, perm)
-		if err := os.Mkdir(destPath, perm); err != nil {
+		if err := c.destMkdir(destPath, perm); err != nil {
 			return fmt.Errorf("error creating directory %q: %w", destPath, err)
 		}
 		freshlyCreated = true
 		if perm&c.processUmask != 0 {
-			if err := os.Chmod(destPath, perm); err != nil {
+			if err := c.destChmod(destPath, perm); err != nil {
 				return fmt.Errorf("error changing permissions for %q to %s: %w", destPath, perm, err)
 			}
 		}
@@ -548,7 +562,7 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 		existingStat, _ = destFileInfo.Sys().(*syscall.Stat_t)
 		if destFileInfo.Mode().Perm() != perm {
 			logboek.Context(ctx).Debug().LogF("Setting perms of already present dir %q to %s.\n", destPath, perm)
-			if err := os.Chmod(destPath, perm); err != nil {
+			if err := c.destChmod(destPath, perm); err != nil {
 				return fmt.Errorf("error changing permissions for %q to %s: %w", destPath, perm, err)
 			}
 		}
@@ -575,10 +589,10 @@ func (c *CopyRecurse) copyFile(ctx context.Context, src string, srcFileInfo os.F
 	var existingStat *syscall.Stat_t
 	destExisted := false
 
-	if fi, err := os.Lstat(dest); err == nil {
+	if fi, err := c.destLstat(dest); err == nil {
 		if !fi.Mode().IsRegular() {
 			logboek.Context(ctx).Debug().LogF("Removing non-regular path %q.\n", dest)
-			if err := os.RemoveAll(dest); err != nil {
+			if err := c.destRemoveAll(dest); err != nil {
 				return fmt.Errorf("error removing path %q: %w", dest, err)
 			}
 		} else {
@@ -591,7 +605,7 @@ func (c *CopyRecurse) copyFile(ctx context.Context, src string, srcFileInfo os.F
 	perm := srcFileInfo.Mode().Perm()
 
 	logboek.Context(ctx).Debug().LogF("Creating destination file %q with perms %s.\n", dest, perm)
-	destFile, err := os.OpenFile(dest, os.O_RDWR|os.O_CREATE|os.O_TRUNC, perm)
+	destFile, err := c.destOpenFile(dest, os.O_RDWR|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return fmt.Errorf("error creating file %q: %w", dest, err)
 	}
@@ -631,12 +645,12 @@ func (c *CopyRecurse) copySymlink(ctx context.Context, src string, dest string) 
 	}
 
 	logboek.Context(ctx).Debug().LogF("Removing path %q.\n", dest)
-	if err := os.RemoveAll(dest); err != nil {
+	if err := c.destRemoveAll(dest); err != nil {
 		return fmt.Errorf("error removing path %q: %w", dest, err)
 	}
 
 	logboek.Context(ctx).Debug().LogF("Creating symlink from %q to %q.\n", dest, linkDestination)
-	if err := os.Symlink(linkDestination, dest); err != nil {
+	if err := c.destSymlink(linkDestination, dest); err != nil {
 		return fmt.Errorf("error creating symlink %q: %w", dest, err)
 	}
 
@@ -677,7 +691,7 @@ func (c *CopyRecurse) processDirOwnership(ctx context.Context, path string, srcS
 	}
 
 	logboek.Context(ctx).Debug().LogF("Changing dir %q ownership to %d/%d.\n", path, targetUID, targetGID)
-	if err := os.Lchown(path, targetUID, targetGID); err != nil {
+	if err := c.destLchown(path, targetUID, targetGID); err != nil {
 		return fmt.Errorf("error changing ownership for %q: %w", path, err)
 	}
 
@@ -689,6 +703,133 @@ func currentOwnership(st *syscall.Stat_t, fallbackUID, fallbackGID int) (int, in
 		return fallbackUID, fallbackGID
 	}
 	return int(st.Uid), int(st.Gid)
+}
+
+// followedDestPath returns where the destination path is located once the kept symlinks on the way to
+// it are followed, and whether there are any.
+func (c *CopyRecurse) followedDestPath(path string) (string, bool) {
+	if len(c.followedDestDirs) == 0 {
+		return path, false
+	}
+
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if followedDir, ok := c.followedDestDirs[dir]; ok {
+			return filepath.Join(followedDir, path[len(dir):]), true
+		}
+		if len(dir) <= len(c.dest) {
+			return path, false
+		}
+	}
+}
+
+// followDestDir returns where the destination directory path is located and its file info. With a dest
+// root, a symlink in place of the directory is followed when it leads to a directory inside the dest
+// root. A symlink that leads to no directory is returned as it is, to be replaced with a directory.
+func (c *CopyRecurse) followDestDir(path string) (string, os.FileInfo, error) {
+	destPath, _ := c.followedDestPath(path)
+
+	fileInfo, err := c.destLstat(destPath)
+	if err != nil || c.destRoot == "" || fileInfo.Mode()&os.ModeSymlink == 0 {
+		return destPath, fileInfo, err
+	}
+
+	// The copies queued so far come first: they can change what the symlink leads to, and can be
+	// copied to the paths the entries behind the symlink land on.
+	c.queuedWG.Wait()
+
+	dir, err := securejoin.SecureJoin(c.destRoot, c.destRootRel(destPath))
+	if errors.Is(err, syscall.ELOOP) {
+		return destPath, fileInfo, nil
+	} else if err != nil {
+		return destPath, nil, fmt.Errorf("error resolving symlink in dest root %q: %w", c.destRoot, err)
+	}
+
+	dirInfo, err := c.destLstat(dir)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return destPath, fileInfo, nil
+	} else if err != nil {
+		return destPath, nil, fmt.Errorf("error getting file info for %q: %w", dir, err)
+	} else if !dirInfo.IsDir() {
+		return destPath, fileInfo, nil
+	}
+
+	c.followedDestDirs[path] = dir
+
+	return dir, dirInfo, nil
+}
+
+// destRootRel returns the destination path relative to the dest root. A path outside the dest root is
+// refused by destRootFS.
+func (c *CopyRecurse) destRootRel(path string) string {
+	rel, _ := filepath.Rel(c.destRoot, path) // Both are absolute.
+	return rel
+}
+
+// The functions below run an operation on a destination path: inside the dest root when there is one,
+// so that no symlink on the way leads out of it. There, every operation walks the path from the dest
+// root, one directory at a time.
+
+func (c *CopyRecurse) destLstat(path string) (os.FileInfo, error) {
+	if c.destRootFS == nil {
+		return os.Lstat(path)
+	}
+	return c.destRootFS.Lstat(c.destRootRel(path))
+}
+
+func (c *CopyRecurse) destStat(path string) (os.FileInfo, error) {
+	if c.destRootFS == nil {
+		return os.Stat(path)
+	}
+	return c.destRootFS.Stat(c.destRootRel(path))
+}
+
+func (c *CopyRecurse) destMkdir(path string, perm os.FileMode) error {
+	if c.destRootFS == nil {
+		return os.Mkdir(path, perm)
+	}
+	return c.destRootFS.Mkdir(c.destRootRel(path), perm)
+}
+
+func (c *CopyRecurse) destMkdirAll(path string, perm os.FileMode) error {
+	if c.destRootFS == nil {
+		return os.MkdirAll(path, perm)
+	}
+	return c.destRootFS.MkdirAll(c.destRootRel(path), perm)
+}
+
+func (c *CopyRecurse) destChmod(path string, perm os.FileMode) error {
+	if c.destRootFS == nil {
+		return os.Chmod(path, perm)
+	}
+	return c.destRootFS.Chmod(c.destRootRel(path), perm)
+}
+
+func (c *CopyRecurse) destLchown(path string, uid, gid int) error {
+	if c.destRootFS == nil {
+		return os.Lchown(path, uid, gid)
+	}
+	return c.destRootFS.Lchown(c.destRootRel(path), uid, gid)
+}
+
+func (c *CopyRecurse) destRemoveAll(path string) error {
+	if c.destRootFS == nil {
+		return os.RemoveAll(path)
+	}
+	return c.destRootFS.RemoveAll(c.destRootRel(path))
+}
+
+func (c *CopyRecurse) destOpenFile(path string, flag int, perm os.FileMode) (*os.File, error) {
+	if c.destRootFS == nil {
+		return os.OpenFile(path, flag, perm)
+	}
+	return c.destRootFS.OpenFile(c.destRootRel(path), flag, perm)
+}
+
+func (c *CopyRecurse) destSymlink(target, path string) error {
+	if c.destRootFS == nil {
+		return os.Symlink(target, path)
+	}
+	return c.destRootFS.Symlink(target, c.destRootRel(path))
 }
 
 func walkPath(ctx context.Context, path string, fn func(entryRelPath string, dirEntry *fs.DirEntry, err error) error) error {

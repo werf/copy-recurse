@@ -42,6 +42,22 @@ type Options struct {
 	// Values <= 1 keep the previous serial behavior. Directory creation and match
 	// callbacks always run on the walker goroutine regardless of this value.
 	Parallelism int
+
+	// DestRoot is the root of the filesystem dest is in, such as the root of a container mounted on the
+	// host. dest has to be DestRoot or a path inside it. With DestRoot set:
+	//
+	//   - A destination symlink in place of a copied directory is kept when it leads to a directory, and
+	//     the entries are copied into that directory, which gets the permissions and ownership of the
+	//     source directory. The symlink is resolved inside DestRoot: an absolute target starts at
+	//     DestRoot and ".." does not lead above it. A symlink that leads to no directory is replaced
+	//     with a directory. Without DestRoot such a symlink is replaced when it is below dest, and
+	//     resolved on the host when it is dest.
+	//   - Entries copied through a kept symlink are copied one by one, in the order they are walked, after
+	//     the copies started before them: they can land on a path that another entry is copied to.
+	//   - Destination paths are accessed inside DestRoot, with os.Root: nothing is created, changed or
+	//     removed outside of it. A symlink on the way to the parent directory of dest is not resolved
+	//     inside DestRoot: the copy fails when it is absolute or leads out of DestRoot.
+	DestRoot string
 }
 
 type CopyRecurse struct {
@@ -58,6 +74,12 @@ type CopyRecurse struct {
 	// TODO: how memory/CPU-effective is working with this?
 	visitedDestDirs []string
 
+	destRoot string
+	// destRootFS runs the destination operations inside destRoot. It is nil without destRoot.
+	destRootFS *os.Root
+	// followedDestDirs maps a destination directory that is a kept symlink to the directory it leads to.
+	followedDestDirs map[string]string
+
 	processUmask os.FileMode
 	processUID   int
 	processGID   int
@@ -67,6 +89,7 @@ type CopyRecurse struct {
 	workCtx     context.Context
 	workCancel  context.CancelFunc
 	workWG      sync.WaitGroup
+	queuedWG    sync.WaitGroup
 	errMu       sync.Mutex
 	firstErr    error
 }

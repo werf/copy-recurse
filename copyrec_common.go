@@ -9,9 +9,15 @@ import (
 type DirAction int
 
 const (
+	// DirMatch copies the directory with all its entries.
 	DirMatch DirAction = iota
+	// DirFallThrough matches the entries of the directory one by one. The directory is created only
+	// as a parent of a matched entry.
 	DirFallThrough
+	// DirSkip copies nothing from the directory.
 	DirSkip
+	// DirMatchFallThrough copies the directory itself, even if empty, and matches its entries one by one.
+	DirMatchFallThrough
 )
 
 type Options struct {

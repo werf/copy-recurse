@@ -294,6 +294,39 @@ var _ = Describe("CopyRecurse", func() {
 				},
 			},
 		),
+		Entry("copy a matched directory and only its matching entries",
+			CopyRecurseTestConfig{
+				CopyRecurseOptions: copyrec.Options{
+					MatchFile: func(path string) (bool, error) {
+						return filepath.Base(path) != "unmatched-file", nil
+					},
+					MatchDir: func(path string) (copyrec.DirAction, error) {
+						return copyrec.DirMatchFallThrough, nil
+					},
+				},
+				CreateFilesFunc: func(config CopyRecurseTestConfig) {
+					Expect(os.Mkdir(filepath.Join(tmpSrc, "subdir"), 0o750)).To(Succeed())
+					touchFile(filepath.Join(tmpSrc, "subdir", "matched-file"))
+					touchFile(filepath.Join(tmpSrc, "subdir", "unmatched-file"))
+					Expect(os.Mkdir(filepath.Join(tmpSrc, "subdir", "empty-subdir"), 0o705)).To(Succeed())
+					Expect(os.Mkdir(filepath.Join(tmpSrc, "only-unmatched-subdir"), 0o751)).To(Succeed())
+					touchFile(filepath.Join(tmpSrc, "only-unmatched-subdir", "unmatched-file"))
+				},
+				ExpectedFunc: func(config CopyRecurseTestConfig) {
+					fi, _ := getFileInfoAndStat(filepath.Join(tmpDest, "subdir"))
+					Expect(fi.Mode().String()).To(Equal(os.FileMode(0o750 | os.ModeDir).String()))
+					Expect(filepath.Join(tmpDest, "subdir", "matched-file")).To(BeAnExistingFile())
+					Expect(filepath.Join(tmpDest, "subdir", "unmatched-file")).ToNot(BeAnExistingFile())
+
+					fi, _ = getFileInfoAndStat(filepath.Join(tmpDest, "subdir", "empty-subdir"))
+					Expect(fi.Mode().String()).To(Equal(os.FileMode(0o705 | os.ModeDir).String()))
+
+					fi, _ = getFileInfoAndStat(filepath.Join(tmpDest, "only-unmatched-subdir"))
+					Expect(fi.Mode().String()).To(Equal(os.FileMode(0o751 | os.ModeDir).String()))
+					Expect(filepath.Join(tmpDest, "only-unmatched-subdir", "unmatched-file")).ToNot(BeAnExistingFile())
+				},
+			},
+		),
 		Entry("copy only matching file",
 			CopyRecurseTestConfig{
 				CopyRecurseOptions: copyrec.Options{

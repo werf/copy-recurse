@@ -331,6 +331,12 @@ func (c *CopyRecurse) processDir(ctx context.Context, src, dest string) error {
 	case DirFallThrough:
 		logboek.Context(ctx).Debug().LogF("Will look for matches in directory %q.\n", src)
 		return nil
+	case DirMatchFallThrough:
+		logboek.Context(ctx).Debug().LogF("Dir %q matched, will look for matches in it.\n", src)
+		if err := c.createEmptyDirsChain(ctx, dest); err != nil {
+			return fmt.Errorf("error creating empty dirs chain: %w", err)
+		}
+		return nil
 	case DirSkip:
 		logboek.Context(ctx).Debug().LogF("Skipping directory %q.\n", src)
 		return fs.SkipDir

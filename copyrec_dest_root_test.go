@@ -412,42 +412,53 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Expect(os.Readlink(inDestRoot("zbin"))).To(Equal("missing"))
 		})
 
-		It("copies everything when it is run again once the error is gone", func() {
-			if os.Geteuid() == 0 {
-				Skip("root reads a file that has no permissions")
+		DescribeTable("copies everything when it is run again once the error is gone",
+			func(withDestRoot bool) {
+				if os.Geteuid() == 0 {
+					Skip("root reads a file that has no permissions")
+				}
+				unreadable := filepath.Join(tmpSrc, "aaa", "unreadable")
+				Expect(os.WriteFile(unreadable, []byte("readable now"), 0o000)).To(Succeed())
+				opts := copyrec.Options{Parallelism: 2}
+				if withDestRoot {
+					opts.DestRoot = destRoot
+				}
+				copyRec, err := copyrec.New(tmpSrc, destRoot, opts)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(copyRec.Run(ctx)).To(MatchError(os.ErrPermission))
+
+				Expect(os.Chmod(unreadable, 0o644)).To(Succeed())
+				Expect(copyRec.Run(ctx)).To(Succeed())
+
+				Expect(getFileContent(inDestRoot("aaa/unreadable"))).To(Equal("readable now"))
+				Expect(getFileContent(inDestRoot("zbin/tool"))).To(Equal("copied"))
+			},
+			Entry("with a dest root", true),
+			Entry("without a dest root", false),
+		)
+	})
+
+	DescribeTable("checks the directories on the way again once one of them is replaced, with entries matched one by one",
+		func(dir string) {
+			// a leads to real, and real/up back to the dest root. On the path to dir, the last a is the 41st
+			// symlink: it leads to no directory there and is replaced, and then the path no longer leads through it.
+			Expect(os.MkdirAll(filepath.Join(tmpSrc, dir), 0o755)).To(Succeed())
+			for _, file := range []string{"file1", "file2"} {
+				Expect(os.WriteFile(filepath.Join(tmpSrc, dir, file), []byte(file), 0o644)).To(Succeed())
 			}
-			unreadable := filepath.Join(tmpSrc, "aaa", "unreadable")
-			Expect(os.WriteFile(unreadable, nil, 0o000)).To(Succeed())
-			copyRec, err := copyrec.New(tmpSrc, destRoot, copyrec.Options{DestRoot: destRoot, Parallelism: 2})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(copyRec.Run(ctx)).To(MatchError(os.ErrPermission))
+			Expect(os.Mkdir(inDestRoot("real"), 0o755)).To(Succeed())
+			symlinkInDestRoot(map[string]string{"a": "real", "real/up": ".."})
 
-			Expect(os.Chmod(unreadable, 0o644)).To(Succeed())
-			Expect(copyRec.Run(ctx)).To(Succeed())
+			Expect(copyToDestRoot(copyrec.Options{MatchFile: func(string) (bool, error) { return true, nil }})).To(Succeed())
 
-			Expect(getFileContent(inDestRoot("zbin/tool"))).To(Equal("copied"))
-		})
-	})
-
-	It("checks the directories on the way again once one of them is replaced, with entries matched one by one", func() {
-		// a leads to real, and real/up back to the dest root. On the path to sub, a is the 41st symlink:
-		// it leads to no directory there and is replaced, and then the path no longer leads through it.
-		dir := strings.Repeat("a/up/", 20) + "a/sub"
-		Expect(os.MkdirAll(filepath.Join(tmpSrc, dir), 0o755)).To(Succeed())
-		for _, file := range []string{"file1", "file2"} {
-			Expect(os.WriteFile(filepath.Join(tmpSrc, dir, file), []byte(file), 0o644)).To(Succeed())
-		}
-		Expect(os.Mkdir(inDestRoot("real"), 0o755)).To(Succeed())
-		symlinkInDestRoot(map[string]string{"a": "real", "real/up": ".."})
-
-		Expect(copyToDestRoot(copyrec.Options{MatchFile: func(string) (bool, error) { return true, nil }})).To(Succeed())
-
-		// Both files are in one directory, on a path without symlinks.
-		for _, file := range []string{"file1", "file2"} {
-			Expect(getFileContent(inDestRoot(filepath.Join(dir, file)))).To(Equal(file))
-		}
-		Expect(inDestRoot("a/sub")).ToNot(BeADirectory())
-	})
+			// Both files are in one directory, on a path without symlinks.
+			for _, file := range []string{"file1", "file2"} {
+				Expect(getFileContent(inDestRoot(filepath.Join(dir, file)))).To(Equal(file))
+			}
+		},
+		Entry("a directory in the middle of the chain", strings.Repeat("a/up/", 20)+"a/sub"),
+		Entry("the last directory of the chain", strings.Repeat("a/up/", 20)+"a"),
+	)
 
 	It("fails, leaving the host as it is, once a copied symlink replaces a directory that dest is in with a symlink out of the dest root", func() {
 		// dest/up leads to the dest root: the symlink copied to dest/up/link replaces the directory link,

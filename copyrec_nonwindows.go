@@ -11,7 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -51,9 +51,14 @@ func New(src, dest string, opts Options) (*CopyRecurse, error) {
 		return nil, fmt.Errorf("error getting absolute path for dest %q: %w", dest, err)
 	}
 
-	copyRec.dest, err = dereferenceDestIfDir(copyRec.dest)
-	if err != nil {
-		return nil, fmt.Errorf("error dereferencing dest if directory: %w", err)
+	// Only a directory is copied into what a dest symlink points to. A file or a symlink
+	// replaces dest itself: following the symlink would make the copy remove the directory
+	// it points to, wherever that is.
+	if srcFileInfo, err := os.Lstat(copyRec.src); err == nil && srcFileInfo.IsDir() {
+		copyRec.dest, err = dereferenceDestIfDir(copyRec.dest)
+		if err != nil {
+			return nil, fmt.Errorf("error dereferencing dest if directory: %w", err)
+		}
 	}
 
 	switch {
@@ -463,7 +468,9 @@ func (c *CopyRecurse) createEmptyDirsChain(ctx context.Context, destPath string)
 		}
 	}
 
-	sort.Slice(dirsToVisit, func(i, j int) bool { return i > j })
+	// Parents first: a dir is checked with lstat only once its parent is known to be a real
+	// directory, so a symlink on the chain is replaced instead of being followed.
+	slices.Reverse(dirsToVisit)
 
 	for _, dir := range dirsToVisit {
 		if err := c.createEmptyDirInChain(ctx, dir); err != nil {

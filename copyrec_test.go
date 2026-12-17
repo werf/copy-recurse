@@ -2,6 +2,7 @@ package copyrec_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -142,6 +143,66 @@ var _ = Describe("CopyRecurse", func() {
 
 					Expect(filepath.Join(tmpDest, "usr", "bin", "myapp")).To(BeAnExistingFile())
 					Expect(filepath.Join(tmpDest, "bin", "myapp")).To(BeAnExistingFile())
+				},
+			},
+		),
+		Entry("replace a destination symlink to a directory with a copied file, keeping the directory",
+			CopyRecurseTestConfig{
+				SrcRel:             "file",
+				DestRel:            "link",
+				CopyRecurseOptions: copyrec.Options{},
+				CreateFilesFunc: func(config CopyRecurseTestConfig) {
+					Expect(os.WriteFile(filepath.Join(tmpSrc, "file"), []byte("content"), 0o644)).To(Succeed())
+					createDirWithFile(filepath.Join(tmpRoot, "outside"))
+					Expect(os.Symlink(filepath.Join(tmpRoot, "outside"), filepath.Join(tmpDest, "link"))).To(Succeed())
+				},
+				ExpectedFunc: func(config CopyRecurseTestConfig) {
+					fi, _ := getFileInfoAndStat(filepath.Join(tmpDest, "link"))
+					Expect(fi.Mode().IsRegular()).To(BeTrue())
+					Expect(getFileContent(filepath.Join(tmpDest, "link"))).To(Equal("content"))
+					expectDirWithFile(filepath.Join(tmpRoot, "outside"))
+				},
+			},
+		),
+		Entry("replace a destination symlink to a directory with a copied symlink, keeping the directory",
+			CopyRecurseTestConfig{
+				SrcRel:             "symlink",
+				DestRel:            "link",
+				CopyRecurseOptions: copyrec.Options{},
+				CreateFilesFunc: func(config CopyRecurseTestConfig) {
+					// The source symlink points at an existing directory, so it must not be stat-ed as one.
+					Expect(os.Mkdir(filepath.Join(tmpSrc, "target"), 0o755)).To(Succeed())
+					Expect(os.Symlink("target", filepath.Join(tmpSrc, "symlink"))).To(Succeed())
+					createDirWithFile(filepath.Join(tmpRoot, "outside"))
+					Expect(os.Symlink(filepath.Join(tmpRoot, "outside"), filepath.Join(tmpDest, "link"))).To(Succeed())
+				},
+				ExpectedFunc: func(config CopyRecurseTestConfig) {
+					Expect(os.Readlink(filepath.Join(tmpDest, "link"))).To(Equal("target"))
+					expectDirWithFile(filepath.Join(tmpRoot, "outside"))
+				},
+			},
+		),
+		Entry("create a deep destination dir chain parents first, replacing a symlink on it",
+			CopyRecurseTestConfig{
+				CopyRecurseOptions: copyrec.Options{
+					MatchFile: func(path string) (bool, error) { return true, nil },
+				},
+				CreateFilesFunc: func(config CopyRecurseTestConfig) {
+					deepDir := filepath.Join(tmpSrc, deepRelDir())
+					Expect(os.MkdirAll(deepDir, 0o755)).To(Succeed())
+					Expect(os.WriteFile(filepath.Join(deepDir, "file"), []byte("content"), 0o644)).To(Succeed())
+
+					Expect(os.Mkdir(filepath.Join(tmpRoot, "outside"), 0o755)).To(Succeed())
+					Expect(os.Symlink(filepath.Join(tmpRoot, "outside"), filepath.Join(tmpDest, "d1"))).To(Succeed())
+				},
+				ExpectedFunc: func(config CopyRecurseTestConfig) {
+					fi, _ := getFileInfoAndStat(filepath.Join(tmpDest, "d1"))
+					Expect(fi.IsDir()).To(BeTrue())
+					Expect(getFileContent(filepath.Join(tmpDest, deepRelDir(), "file"))).To(Equal("content"))
+
+					outsideEntries, err := os.ReadDir(filepath.Join(tmpRoot, "outside"))
+					Expect(err).ToNot(HaveOccurred())
+					Expect(outsideEntries).To(BeEmpty())
 				},
 			},
 		),
@@ -446,6 +507,26 @@ func getFirstUserGroupSortedNumerically() int {
 	groups, err := os.Getgroups()
 	Expect(err).ToNot(HaveOccurred())
 	return groups[0]
+}
+
+// deepRelDir is 14 levels deep: an index-based sort.Slice only happened to reverse chains of up to 12 dirs.
+func deepRelDir() string {
+	var parts []string
+	for i := 1; i <= 14; i++ {
+		parts = append(parts, fmt.Sprintf("d%d", i))
+	}
+	return filepath.Join(parts...)
+}
+
+func createDirWithFile(dir string) {
+	Expect(os.Mkdir(dir, 0o755)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(dir, "keep"), []byte("keep"), 0o644)).To(Succeed())
+}
+
+func expectDirWithFile(dir string) {
+	fi, _ := getFileInfoAndStat(dir)
+	Expect(fi.IsDir()).To(BeTrue())
+	Expect(getFileContent(filepath.Join(dir, "keep"))).To(Equal("keep"))
 }
 
 func touchFile(path string) {

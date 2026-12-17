@@ -2,6 +2,7 @@ package copyrec_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,6 +98,7 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Entry("chain of symlinks", map[string]string{"bin": "sbin", "sbin": "usr/bin"}, "usr/bin", copyrec.Options{}),
 			Entry(`symlink through ".." of a directory`, map[string]string{"bin": "usr/bin/../bin"}, "usr/bin", copyrec.Options{}),
 			Entry(`symlink through ".." of a symlink to a directory`, map[string]string{"bin": "sbin/../bin", "sbin": "usr/bin"}, "usr/bin", copyrec.Options{}),
+			Entry(`symlink through "." and ".."`, map[string]string{"bin": "usr/./../usr/bin"}, "usr/bin", copyrec.Options{}),
 			Entry("symlink leading above the dest root", map[string]string{"bin": "../../usr/bin"}, "usr/bin", copyrec.Options{}),
 			Entry(`symlink to ".." of the dest root`, map[string]string{"bin": ".."}, ".", copyrec.Options{}),
 			Entry("absolute symlink", map[string]string{"bin": "HOST"}, "HOST", copyrec.Options{}),
@@ -138,6 +140,7 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Entry(`symlink to a directory through ".." of a dangling symlink`, map[string]string{"bin": "sbin/../usr/bin", "sbin": "missing"}),
 			Entry(`symlink to ".." of a file`, map[string]string{"bin": "usr/bin/keep/.."}),
 			Entry(`symlink to ".." of a missing path`, map[string]string{"bin": "missing/.."}),
+			Entry("symlink to a name that is too long for a file", map[string]string{"bin": strings.Repeat("a", 256)}),
 			Entry("absolute symlink to a directory outside the dest root", map[string]string{"bin": "HOST"}),
 		)
 
@@ -205,6 +208,35 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Entry("with the directory in the group of the source directory", true),
 		)
 
+		It("gives the requested group to the entries created in a directory that gives them its group", func() {
+			// The setgid bit of usr/bin, which the source directory has as well, gives the entries created
+			// in it the group of usr/bin.
+			Expect(os.Lchown(inDestRoot("usr/bin"), -1, getOtherUserGroup())).To(Succeed())
+			Expect(os.Chmod(inDestRoot("usr/bin"), 0o750|os.ModeSetgid)).To(Succeed())
+			Expect(os.Mkdir(filepath.Join(tmpSrc, "bin", "sub"), 0o750)).To(Succeed())
+			symlinkInDestRoot(map[string]string{"bin": "usr/bin"})
+
+			Expect(copyToDestRoot(copyrec.Options{GID: intToUint32Ptr(os.Getegid())})).To(Succeed())
+
+			for _, path := range []string{"usr/bin/tool", "usr/bin/sub"} {
+				_, stat := getFileInfoAndStat(inDestRoot(path))
+				Expect(int(stat.Gid)).To(Equal(os.Getegid()), path)
+			}
+		})
+
+		It("follows the symlinks as they are when it is run again", func() {
+			symlinkInDestRoot(map[string]string{"bin": "usr/bin"})
+			copyRec, err := copyrec.New(tmpSrc, destRoot, copyrec.Options{DestRoot: destRoot})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(copyRec.Run(ctx)).To(Succeed())
+
+			Expect(os.Remove(inDestRoot("bin"))).To(Succeed())
+			Expect(os.Mkdir(inDestRoot("bin"), 0o750)).To(Succeed())
+			Expect(copyRec.Run(ctx)).To(Succeed())
+
+			Expect(getFileContent(inDestRoot("bin/tool"))).To(Equal("copied"))
+		})
+
 		DescribeTable("follows a kept symlink again once a copied symlink changes where it leads",
 			func(opts copyrec.Options) {
 				// bin leads to current, which is the dest root until the symlink copied to bin/current
@@ -225,8 +257,44 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 		)
 	})
 
+	DescribeTable("follows as many symlinks on the way to a directory as Linux does, 40",
+		func(binLinks, subLinks int, wantFile string) {
+			// bin leads to usr/bin through binLinks symlinks, and usr/bin/sub to usr/bin/real through subLinks.
+			symlinkChain := func(dir, name string, links int, target string) {
+				for i := range links {
+					link, next := fmt.Sprint(name, i), fmt.Sprint(name, i+1)
+					if i == 0 {
+						link = name
+					}
+					if i == links-1 {
+						next = target
+					}
+					symlinkInDestRoot(map[string]string{filepath.Join(dir, link): next})
+				}
+			}
+			symlinkChain(".", "bin", binLinks, "usr/bin")
+			Expect(os.Mkdir(inDestRoot("usr/bin/real"), 0o755)).To(Succeed())
+			symlinkChain("usr/bin", "sub", subLinks, "real")
+			Expect(os.MkdirAll(filepath.Join(tmpSrc, "bin", "sub"), 0o755)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(tmpSrc, "bin", "sub", "file"), []byte("copied"), 0o644)).To(Succeed())
+
+			Expect(copyToDestRoot(copyrec.Options{})).To(Succeed())
+
+			// The file is in wantFile, on a path without symlinks.
+			for dir := filepath.Dir(wantFile); dir != "."; dir = filepath.Dir(dir) {
+				fi, _ := getFileInfoAndStat(inDestRoot(dir))
+				Expect(fi.IsDir()).To(BeTrue(), dir)
+			}
+			Expect(getFileContent(inDestRoot(wantFile))).To(Equal("copied"))
+		},
+		Entry("40 symlinks are followed", 40, 0, "usr/bin/sub/file"),
+		Entry("a symlink in place of the 41st is replaced", 41, 0, "bin/sub/file"),
+		Entry("40 symlinks are followed, in two directories", 39, 1, "usr/bin/real/file"),
+		Entry("a symlink in place of the 41st is replaced, in two directories", 40, 1, "usr/bin/sub/file"),
+	)
+
 	DescribeTable("copies entries that land on one path through a symlink in the order they are walked",
-		func(link, dir string) {
+		func(link, dir string, runs int) {
 			// Both source directories have the file, and the one walked last is copied over the other.
 			firstDir, lastDir := min(link, dir), max(link, dir)
 			for _, srcDir := range []string{firstDir, lastDir} {
@@ -237,12 +305,17 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 			Expect(os.Mkdir(inDestRoot(dir), 0o755)).To(Succeed())
 			symlinkInDestRoot(map[string]string{link: dir})
 
-			Expect(copyToDestRoot(copyrec.Options{Parallelism: 2})).To(Succeed())
+			copyRec, err := copyrec.New(tmpSrc, destRoot, copyrec.Options{DestRoot: destRoot, Parallelism: 2})
+			Expect(err).ToNot(HaveOccurred())
+			for range runs {
+				Expect(copyRec.Run(ctx)).To(Succeed())
+			}
 
 			Expect(getFileContent(inDestRoot(filepath.Join(dir, "file")))).To(Equal("last"))
 		},
-		Entry("a copy started before the symlink, then a copy through the symlink", "zbin", "abin"),
-		Entry("a copy through the symlink, then a copy of an entry walked after it", "abin", "zdir"),
+		Entry("a copy started before the symlink, then a copy through the symlink", "zbin", "abin", 1),
+		Entry("a copy through the symlink, then a copy of an entry walked after it", "abin", "zdir", 1),
+		Entry("a copy through the symlink, then a copy of an entry walked after it, run twice", "abin", "zdir", 2),
 	)
 
 	DescribeTable("copies entries in the order they are walked once a copied symlink makes them land on one path",
@@ -412,8 +485,13 @@ var _ = Describe("CopyRecurse with a dest root", func() {
 	)
 })
 
-// getOtherUserGroup returns a group of the user that files are not created with, or skips the spec.
+// getOtherUserGroup returns a group that the user can give files to, and does not create them with, or
+// skips the spec.
 func getOtherUserGroup() int {
+	if os.Geteuid() == 0 {
+		return os.Getegid() + 1
+	}
+
 	groups, err := os.Getgroups()
 	Expect(err).ToNot(HaveOccurred())
 

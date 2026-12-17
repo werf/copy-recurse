@@ -40,8 +40,6 @@ func New(src, dest string, opts Options) (*CopyRecurse, error) {
 	u := syscall.Umask(0)
 	syscall.Umask(u)
 	copyRec.processUmask = os.FileMode(u)
-	copyRec.processUID = os.Geteuid()
-	copyRec.processGID = os.Getegid()
 
 	var err error
 	copyRec.src, err = filepath.Abs(src)
@@ -63,8 +61,6 @@ func New(src, dest string, opts Options) (*CopyRecurse, error) {
 		if rel, err := filepath.Rel(copyRec.destRoot, copyRec.dest); err != nil || !filepath.IsLocal(rel) {
 			return nil, fmt.Errorf("dest %q is not inside dest root %q", copyRec.dest, copyRec.destRoot)
 		}
-
-		copyRec.followedDestDirs = map[string]string{}
 	} else if srcFileInfo, err := os.Lstat(copyRec.src); err == nil && srcFileInfo.IsDir() {
 		// Only a directory is copied into what a dest symlink points to. A file or a symlink
 		// replaces dest itself: following the symlink would make the copy remove the directory
@@ -103,6 +99,8 @@ func New(src, dest string, opts Options) (*CopyRecurse, error) {
 }
 
 func (c *CopyRecurse) Run(ctx context.Context) error {
+	// What is known about the destination is from this run only.
+	c.visitedDestDirs = nil
 	if c.destRoot != "" {
 		destRootFS, err := os.OpenRoot(c.destRoot)
 		if err != nil {
@@ -110,6 +108,7 @@ func (c *CopyRecurse) Run(ctx context.Context) error {
 		}
 		defer destRootFS.Close()
 		c.destRootFS = destRootFS
+		c.followedDestDirs = map[string]string{}
 	}
 
 	if err := c.prepareDestParentDir(ctx); err != nil {
@@ -490,8 +489,7 @@ func (c *CopyRecurse) createEmptyDirsChain(ctx context.Context, destPath string)
 		}
 	}
 
-	// Parents first: a dir is checked with lstat only once its parent is known to be a real
-	// directory, so a symlink on the chain is replaced instead of being followed.
+	// Parents first: a dir is checked once the directory it is in is in place.
 	slices.Reverse(dirsToVisit)
 
 	for _, dir := range dirsToVisit {
@@ -528,7 +526,6 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 	perm := srcFileInfo.Mode().Perm()
 
 	var existingStat *syscall.Stat_t
-	freshlyCreated := false
 
 	// ownerPath is what is in place of the directory, with the kept symlinks on the way to it followed.
 	ownerPath := c.followedDestPath(destPath)
@@ -538,7 +535,8 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 	// the directory gets the permissions of the source directory, and the symlink gets its ownership.
 	dirPath, dirFileInfo := ownerPath, ownerFileInfo
 	if err == nil && c.destRootFS != nil && ownerFileInfo.Mode()&os.ModeSymlink != 0 {
-		followedPath, followedFileInfo, err := c.followDestSymlink(ownerPath)
+		// The symlinks are counted on the whole path to the directory, from the dest root.
+		followedPath, followedFileInfo, err := c.followDestSymlink(destPath)
 		if err != nil {
 			return fmt.Errorf("error following symlink %q: %w", ownerPath, err)
 		} else if followedFileInfo != nil {
@@ -552,7 +550,6 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 		if err := c.destMkdir(dirPath, perm); err != nil {
 			return fmt.Errorf("error creating directory %q: %w", dirPath, err)
 		}
-		freshlyCreated = true
 		if perm&c.processUmask != 0 {
 			if err := c.destChmod(dirPath, perm); err != nil {
 				return fmt.Errorf("error changing permissions for %q to %s: %w", dirPath, perm, err)
@@ -570,7 +567,6 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 		if err := c.destMkdir(dirPath, perm); err != nil {
 			return fmt.Errorf("error creating directory %q: %w", dirPath, err)
 		}
-		freshlyCreated = true
 		if perm&c.processUmask != 0 {
 			if err := c.destChmod(dirPath, perm); err != nil {
 				return fmt.Errorf("error changing permissions for %q to %s: %w", dirPath, perm, err)
@@ -586,7 +582,16 @@ func (c *CopyRecurse) createEmptyDirInChain(ctx context.Context, destPath string
 		}
 	}
 
-	if err := c.processDirOwnership(ctx, ownerPath, srcStat, existingStat, freshlyCreated); err != nil {
+	// A created directory can get the group of the directory it is in, for one with the setgid bit.
+	if existingStat == nil {
+		fileInfo, err := c.destLstat(ownerPath)
+		if err != nil {
+			return fmt.Errorf("error getting file info for %q: %w", ownerPath, err)
+		}
+		existingStat = statOf(fileInfo)
+	}
+
+	if err := c.processDirOwnership(ctx, ownerPath, srcStat, existingStat); err != nil {
 		return fmt.Errorf("error processing dir ownership: %w", err)
 	}
 
@@ -604,7 +609,6 @@ func (c *CopyRecurse) copyFile(ctx context.Context, src string, srcFileInfo os.F
 	defer srcFile.Close()
 
 	var existingPerm os.FileMode
-	var existingStat *syscall.Stat_t
 	destExisted := false
 
 	if fi, err := c.destLstat(dest); err == nil {
@@ -616,7 +620,6 @@ func (c *CopyRecurse) copyFile(ctx context.Context, src string, srcFileInfo os.F
 		} else {
 			destExisted = true
 			existingPerm = fi.Mode().Perm()
-			existingStat, _ = fi.Sys().(*syscall.Stat_t)
 		}
 	}
 
@@ -642,7 +645,7 @@ func (c *CopyRecurse) copyFile(ctx context.Context, src string, srcFileInfo os.F
 		}
 	}
 
-	if err := c.processFileOwnership(ctx, srcStat, destFile, existingStat); err != nil {
+	if err := c.processFileOwnership(ctx, srcStat, destFile); err != nil {
 		return fmt.Errorf("error processing file ownership: %w", err)
 	}
 
@@ -675,13 +678,17 @@ func (c *CopyRecurse) copySymlink(ctx context.Context, src string, dest string) 
 	return nil
 }
 
-func (c *CopyRecurse) processFileOwnership(ctx context.Context, srcStat *syscall.Stat_t, destFile *os.File, existingStat *syscall.Stat_t) error {
+func (c *CopyRecurse) processFileOwnership(ctx context.Context, srcStat *syscall.Stat_t, destFile *os.File) error {
 	logboek.Context(ctx).Debug().LogF("Processing file %q ownership.\n", destFile.Name())
 
-	targetUID, targetGID := getNewUIDAndGID(c.uid, c.gid, srcStat)
-	currentUID, currentGID := currentOwnership(existingStat, c.processUID, c.processGID)
+	// A created file can get the group of the directory it is in, for one with the setgid bit.
+	fileInfo, err := destFile.Stat()
+	if err != nil {
+		return fmt.Errorf("error getting file info for %q: %w", destFile.Name(), err)
+	}
 
-	if targetUID == currentUID && targetGID == currentGID {
+	targetUID, targetGID := getNewUIDAndGID(c.uid, c.gid, srcStat)
+	if stat := statOf(fileInfo); targetUID == int(stat.Uid) && targetGID == int(stat.Gid) {
 		return nil
 	}
 
@@ -693,18 +700,11 @@ func (c *CopyRecurse) processFileOwnership(ctx context.Context, srcStat *syscall
 	return nil
 }
 
-func (c *CopyRecurse) processDirOwnership(ctx context.Context, path string, srcStat, existingStat *syscall.Stat_t, freshlyCreated bool) error {
+func (c *CopyRecurse) processDirOwnership(ctx context.Context, path string, srcStat, existingStat *syscall.Stat_t) error {
 	logboek.Context(ctx).Debug().LogF("Processing dir %q ownership.\n", path)
 
 	targetUID, targetGID := getNewUIDAndGID(c.uid, c.gid, srcStat)
-	var currentUID, currentGID int
-	if freshlyCreated {
-		currentUID, currentGID = c.processUID, c.processGID
-	} else {
-		currentUID, currentGID = currentOwnership(existingStat, c.processUID, c.processGID)
-	}
-
-	if targetUID == currentUID && targetGID == currentGID {
+	if targetUID == int(existingStat.Uid) && targetGID == int(existingStat.Gid) {
 		return nil
 	}
 
@@ -714,13 +714,6 @@ func (c *CopyRecurse) processDirOwnership(ctx context.Context, path string, srcS
 	}
 
 	return nil
-}
-
-func currentOwnership(st *syscall.Stat_t, fallbackUID, fallbackGID int) (int, int) {
-	if st == nil {
-		return fallbackUID, fallbackGID
-	}
-	return int(st.Uid), int(st.Gid)
 }
 
 // followedDestPath returns where the destination path is located once the kept symlinks on the way to
@@ -736,9 +729,9 @@ func (c *CopyRecurse) followedDestPath(path string) string {
 	return path
 }
 
-// followDestSymlink returns the directory that the destination symlink leads to and its file info, or
-// no file info when the symlink leads to no directory. The symlink is followed inside the dest root,
-// the way a process with the dest root as its root directory follows it.
+// followDestSymlink returns the directory that the destination path leads to and its file info, or no
+// file info when the path leads to no directory. The symlinks on the path are followed inside the dest
+// root, the way a process with the dest root as its root directory follows them.
 func (c *CopyRecurse) followDestSymlink(path string) (string, os.FileInfo, error) {
 	// From here on the entries are copied one by one, in the order they are walked, after the copies
 	// started so far. An entry copied through a symlink can land on a path that another entry is
@@ -769,7 +762,8 @@ func (c *CopyRecurse) followDestSymlink(path string) (string, os.FileInfo, error
 		partPath := filepath.Join(filepath.Join(dirParts...), part)
 		fileInfo, err := c.destRootFS.Lstat(partPath)
 		switch {
-		case errors.Is(err, os.ErrNotExist):
+		case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENAMETOOLONG):
+			// A name too long for a file is not there either.
 			return "", nil, nil
 		case err != nil:
 			return "", nil, fmt.Errorf("error getting file info for %q: %w", partPath, err)

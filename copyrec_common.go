@@ -88,8 +88,6 @@ type CopyRecurse struct {
 	destRemoved atomic.Bool
 
 	processUmask os.FileMode
-	processUID   int
-	processGID   int
 
 	parallelism int
 	workCh      chan copyJob
